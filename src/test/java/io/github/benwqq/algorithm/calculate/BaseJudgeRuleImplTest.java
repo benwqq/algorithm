@@ -174,4 +174,42 @@ public class BaseJudgeRuleImplTest {
         List<TripleAlarm> alarms = Arrays.asList(shortAlarm, longAlarm);
         assertTrue(rule.judgeTime(alarms).isNode());
     }
+
+    /**
+     * keepTime 为 0 或 null 表示不要求最短持续时间：无 mid 节点、或持续 0 秒均应判定满足
+     */
+    @Test
+    public void judgeTime_noMinimumDuration_acceptsAlarmWithoutMid() {
+        TestAlarmLevel zeroKeepTime = new TestAlarmLevel(1, 0, 28, 0L);
+        TestAlarmLevel nullKeepTime = new TestAlarmLevel(2, 1, 28, 60L) {
+            @Override
+            public Long getKeepTime() {
+                return null;
+            }
+        };
+        TestJudgeRule rule = new TestJudgeRule();
+        rule.setAlarmLevels(Arrays.asList(zeroKeepTime, nullKeepTime));
+
+        // keepTime=0，只有 start 没有 mid：不限制最短时长，应满足
+        TripleAlarm startOnly = new TripleAlarm();
+        startOnly.setTermId("t1");
+        startOnly.setAlarmLevel(zeroKeepTime);
+        startOnly.setStart(node("t1", START, 30));
+        assertTrue(rule.judgeTime(Collections.singletonList(startOnly)).isNode());
+
+        // keepTime=0，mid 与 start 时间相同（持续 0 秒）：应满足
+        TripleAlarm sameTime = new TripleAlarm();
+        sameTime.setTermId("t1");
+        sameTime.setAlarmLevel(zeroKeepTime);
+        sameTime.setStart(node("t1", START, 30));
+        sameTime.setMid(node("t1", START, 30));
+        assertTrue(rule.judgeTime(Collections.singletonList(sameTime)).isNode());
+
+        // keepTime=null 视为不要求最短持续时间：无 mid 也应满足
+        TripleAlarm nullKeep = new TripleAlarm();
+        nullKeep.setTermId("t1");
+        nullKeep.setAlarmLevel(nullKeepTime);
+        nullKeep.setStart(node("t1", START, 30));
+        assertTrue(rule.judgeTime(Collections.singletonList(nullKeep)).isNode());
+    }
 }

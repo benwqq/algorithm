@@ -4,12 +4,12 @@
 
     <groupId>io.github.benwqq</groupId>
     <artifactId>algorithm</artifactId>
-    <version>1.0</version>
+    <version>1.0.0</version>
     <packaging>jar</packaging>
 
     <name>algorithm</name>
     <description>3points analysis</description>
-    <url>https://github.com/benwqq/aglorithm</url>
+    <url>https://github.com/benwqq/algorithm</url>
 
     <licenses>
         <license>
@@ -27,9 +27,9 @@
     </developers>
 
     <scm>
-        <connection>scm:git:git://github.com/benwqq/aglorithm.git</connection>
-        <developerConnection>scm:git:ssh://github.com/benwqq/aglorithm.git</developerConnection>
-        <url>https://github.com/benwqq/aglorithm</url>
+        <connection>scm:git:git://github.com/benwqq/algorithm.git</connection>
+        <developerConnection>scm:git:ssh://github.com/benwqq/algorithm.git</developerConnection>
+        <url>https://github.com/benwqq/algorithm</url>
     </scm>
 
     <properties>

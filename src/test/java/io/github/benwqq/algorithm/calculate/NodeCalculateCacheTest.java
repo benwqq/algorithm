@@ -29,11 +29,11 @@ import static org.junit.Assert.assertTrue;
 public class NodeCalculateCacheTest {
 
     /**
-     * 构造单等级规则：阈值 28、keepTime 1800 秒
+     * 构造单等级规则：阈值 28、keepTime 0 秒（不限制最短持续时间）
      */
     private static TestJudgeRule rule() {
         TestJudgeRule rule = new TestJudgeRule();
-        rule.setAlarmLevels(Collections.singletonList(new TestAlarmLevel(2, 0, 28, 1800L)));
+        rule.setAlarmLevels(Collections.singletonList(new TestAlarmLevel(2, 0, 28, 0L)));
         return rule;
     }
 

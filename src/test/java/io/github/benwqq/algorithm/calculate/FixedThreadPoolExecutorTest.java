@@ -43,4 +43,71 @@ public class FixedThreadPoolExecutorTest {
             executor.shutdownNow();
         }
     }
+
+    /**
+     * 有界队列满后应继续扩容到 maximumPoolSize，队列容量受控而非无限堆积
+     */
+    @Test
+    public void boundedQueue_allowsPoolToGrowToMaxPoolSize() throws Exception {
+        FixedThreadPoolExecutor executor = new FixedThreadPoolExecutor(1, 2, 30, "bounded-pool", 1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        try {
+            Future<?> first = executor.submit(() -> {
+                firstStarted.countDown();
+                await(release);
+            });
+            assertTrue(firstStarted.await(5, TimeUnit.SECONDS));
+            // 第二个任务进入容量为 1 的队列
+            Future<?> second = executor.submit(() -> await(release));
+            // 队列已满，第三个任务应触发扩容到 maximumPoolSize(2)
+            Future<?> third = executor.submit(() -> await(release));
+            assertEquals(2, executor.getPoolSize());
+            assertEquals(2, executor.getLargestPoolSize());
+            assertTrue(executor.getQueue().size() <= 1);
+
+            release.countDown();
+            first.get(5, TimeUnit.SECONDS);
+            second.get(5, TimeUnit.SECONDS);
+            third.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * 自定义拒绝策略应生效：队列满且线程达上限时不再同步执行任务，而是交由拒绝策略处理
+     */
+    @Test
+    public void customRejectionHandler_isInvokedWhenSaturated() throws Exception {
+        List<Runnable> rejected = new CopyOnWriteArrayList<>();
+        FixedThreadPoolExecutor executor = new FixedThreadPoolExecutor(1, 1, 30, "reject-pool", 1,
+                (task, exec) -> rejected.add(task));
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        try {
+            executor.submit(() -> {
+                firstStarted.countDown();
+                await(release);
+            });
+            assertTrue(firstStarted.await(5, TimeUnit.SECONDS));
+            // 占用唯一队列位
+            executor.submit(() -> await(release));
+            // 队列满且线程已达 maximumPoolSize，任务被拒绝而不是在调用线程执行
+            executor.submit(() -> { });
+            assertEquals(1, rejected.size());
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
 }

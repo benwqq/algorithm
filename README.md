@@ -25,11 +25,20 @@
 2. **状态 1 / 2（进行中）**：调用 `judgeMid`，若仍满足条件则更新为 `mid`（状态 2）；若不满足条件则记录为 `end`，本次报警结束。
 3. **批次末尾**：`judgeMid` 会收到 `isLastNode` 标记；当最后一个节点仍满足条件时，报警保持进行中（不强制收尾），由下一批数据继续判定。
 4. 未结束的报警（`end == null`）会按 `termId` 缓存在 `PREALARM_MAP` 中，下一次调用计算时会承接上一次的状态继续判定。
+5. **最短持续时间校验**：每条报警在输出前都会通过 `judgeRule.judgeTime` 校验 `AlarmLevel.getKeepTime()`（单位秒）：`keepTime` 为正数时要求 `start -> mid` 的持续时间严格大于 `keepTime`；`keepTime` 为 `null` 或 `<= 0` 表示不要求最短持续时间（存在 `start` 即输出）。未达到最短持续时间的报警不会出现在输出列表中，但未结束的报警状态仍会缓存，以便后续批次继续累计持续时间。同一批次输出按 `AlarmLevel.getPriority()` 升序排列。
 
 运行模式（`NodeCalculate` 的 `linkedEndNode` 参数）：
 
 - `linkedEndNode = true`（默认）：首尾相连模式，一次报警的结束节点会回退复用作为下一段判定的起点。
 - `linkedEndNode = false`：非首尾相连模式，结束节点不复用，按节点顺序推进。
+
+## API 契约
+
+- `syncBeginCalculate` 始终返回非 null 的 `List<TripleAlarm>`：输入非法（`nodes` 为空、`termId` 为空）时返回空列表且不触发回调；回调返回 `null` 时同样返回空列表。
+- 计算或回调抛出异常时，`syncBeginCalculate` 与 `asyncBeginCalculate` 行为一致：捕获异常并记录日志，`sync` 返回空列表，不向调用方抛出。
+- 三/四参构造函数要求 `judgeRule` 与 `outputInterface` 非空；使用单参构造函数注册后，必须先通过 `setJudgeRule` / `setOutputInterface` 完成配置，否则计算入口会抛出 `IllegalStateException`。
+- 自定义 `JudgeRule` 必须按契约实现 `judgeTime`（旧版本未调用该方法）：返回 `null` 或 `isNode=false` 视为未达标，返回 `null` 时会记录 WARN 日志。
+- `asyncBeginCalculate` 使用有界队列与最大线程数：队列饱和时由调用线程执行任务作为背压；若当前线程正执行计算/回调（持有终端锁），为避免锁嵌套死锁会直接拒绝并记录 ERROR 日志。
 
 ## 缓存与生命周期
 
@@ -54,7 +63,7 @@ calculate.unregister();                             // 从 CalculateMap 注销
 <dependency>
     <groupId>io.github.benwqq</groupId>
     <artifactId>algorithm</artifactId>
-    <version>1.0</version>
+    <version>1.0.0</version>
 </dependency>
 ```
 
@@ -152,7 +161,7 @@ List<TripleAlarm> alarms = calculate.syncBeginCalculate(nodes, "12345");
 calculate.asyncBeginCalculate(nodes, "12345");
 ```
 
-更多完整示例见 [`example`](src/main/java/io/github/benwqq/algorithm/example) 包与 [`JudgeTest`](src/main/java/io/github/benwqq/algorithm/test/JudgeTest.java)。
+更多完整示例见 [`example`](src/test/java/io/github/benwqq/algorithm/example) 包与 [`JudgeTest`](src/test/java/io/github/benwqq/algorithm/test/JudgeTest.java)。
 
 ## 日志
 
@@ -164,28 +173,24 @@ calculate.asyncBeginCalculate(nodes, "12345");
 src/main/java/io/github/benwqq/algorithm
 ├── calculate                   # 计算核心
 │   ├── CalculateMap.java        # 计算器全局注册表
-│   ├── FixedThreadPoolExecutor.java # 线程池
+│   ├── FixedThreadPoolExecutor.java # 有界线程池
 │   ├── JudgeRule.java           # 判定规则接口
 │   ├── BaseJudgeRuleImpl.java   # 默认判定规则实现
 │   ├── NodeCalculate.java       # 三点报警计算器（支持首尾相连/非首尾相连）
 │   └── OutPutInterface.java     # 输出回调接口
-├── data                        # 数据模型
-│   ├── BaseData.java            # 业务数据抽象
-│   ├── Node.java                # 数据节点
-│   ├── AlarmLevel.java          # 报警等级
-│   ├── TripleAlarm.java         # 报警结果（起点/持续点/结束点）
-│   ├── ResultNode.java          # 判定结果
-│   └── CalculateResult.java     # 计算结果
-├── example                     # 使用示例（温度报警）
-│   ├── Temp.java
-│   ├── TempUp28.java
-│   ├── TempUp30.java
-│   ├── TempJudgeImpl.java
-│   └── OutPutInterfaceImpl.java
-└── test
-    └── JudgeTest.java           # 示例入口
+└── data                        # 数据模型
+    ├── BaseData.java            # 业务数据抽象
+    ├── Node.java                # 数据节点
+    ├── AlarmLevel.java          # 报警等级
+    ├── TripleAlarm.java         # 报警结果（起点/持续点/结束点）
+    ├── ResultNode.java          # 判定结果
+    └── CalculateResult.java     # 计算结果
 src/main/resources/logback.xml  # 默认日志配置
-src/test/java/...               # 单元测试
+src/test/java/io/github/benwqq/algorithm
+├── calculate                   # 单元测试
+├── example                     # 使用示例（温度报警，不随 jar 发布）
+└── test
+    └── JudgeTest.java           # 示例入口（可运行 main 演示）
 ```
 
 ## 构建与测试
@@ -195,8 +200,12 @@ mvn clean test
 mvn clean package
 ```
 
-项目使用 Maven 构建，源码编码为 UTF-8。
+项目使用 Maven 构建，源码编码为 UTF-8。GitHub Actions 在 push / pull request 时自动执行 `mvn test`（JDK 8 / 17，见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)）。
+
+## 发布说明
+
+各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## License
 
-[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)
+[Apache License 2.0](LICENSE)

@@ -1,10 +1,19 @@
 package io.github.benwqq.algorithm.calculate;
 
-import io.github.benwqq.algorithm.data.*;
-import lombok.Setter;
+import io.github.benwqq.algorithm.data.AlarmLevel;
+import io.github.benwqq.algorithm.data.CalculateResult;
+import io.github.benwqq.algorithm.data.Node;
+import io.github.benwqq.algorithm.data.ResultNode;
+import io.github.benwqq.algorithm.data.TripleAlarm;
 import lombok.extern.slf4j.Slf4j;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -16,6 +25,14 @@ import java.util.concurrent.atomic.AtomicLong;
  * linkedEndNode = true（默认）：首尾相连模式，一次报警的结束节点会回退复用作为下一段判定的起点；
  * linkedEndNode = false：非首尾相连模式，结束节点不复用，按节点顺序推进。
  * <p>
+ * 每条报警在输出前都会通过 {@link JudgeRule#judgeTime(List)} 校验最短持续时间
+ * （{@link AlarmLevel#getKeepTime()}，单位秒；为 null 或 <= 0 表示不要求最短持续时间）：
+ * 未达到最短持续时间的报警不会出现在输出结果中，但未结束的报警状态仍会缓存，
+ * 以便后续批次继续累计持续时间。同一批次输出按 {@link AlarmLevel#getPriority()} 升序排列。
+ * <p>
+ * API 契约：{@link #syncBeginCalculate(List, String)} 始终返回非 null 列表；
+ * 输入非法或计算/回调异常时返回空列表并记录日志。
+ * <p>
  * 未结束的报警按终端号缓存在内存中：长时间未参与计算的终端会按
  * {@link #setPreAlarmExpireMillis(long)} 过期清理，缓存终端数量超过
  * {@link #setMaxPreAlarmTerms(int)} 时淘汰最久未使用的终端。
@@ -23,9 +40,19 @@ import java.util.concurrent.atomic.AtomicLong;
  * @author be
  */
 @Slf4j
-@Setter
 public class NodeCalculate {
-    private static final Executor messageExecutor = new FixedThreadPoolExecutor(5, 80, 30);
+    private static final int ASYNC_QUEUE_CAPACITY = 1024;
+    // 记录当前线程是否正在执行计算/回调（持有终端分段锁），用于饱和时的拒绝策略判断
+    private static final ThreadLocal<Integer> CALCULATION_DEPTH = new ThreadLocal<>();
+    private static final Executor messageExecutor = new FixedThreadPoolExecutor(5, 80, 30, "algorithm-pool",
+            ASYNC_QUEUE_CAPACITY, (task, executor) -> {
+                if (isInsideCalculation()) {
+                    // 回调执行期间当前线程持有终端锁，同步执行可能造成锁嵌套甚至死锁，直接拒绝并记录错误
+                    log.error("异步计算队列已满，当前线程正在执行计算/回调，任务被拒绝");
+                } else {
+                    task.run();
+                }
+            });
     // 终端号锁分段数，固定长度避免锁对象随终端号无限增长
     private static final int TERM_LOCK_STRIPES = 64;
     // 自动清理的最小间隔，避免每次计算都全量扫描缓存
@@ -38,17 +65,17 @@ public class NodeCalculate {
     private final Map<String, PreAlarmEntry> PREALARM_MAP = new ConcurrentHashMap<>();
     // 最近一次自动清理的时间，用于限制清理频率
     private final AtomicLong lastCleanupTime = new AtomicLong(0);
+    //全局注册表中用于区分计算器的唯一标识
+    private final String key;
 
     // 未结束报警的过期时间（毫秒），超过该时间未再参与计算的终端会被清理
     private volatile long preAlarmExpireMillis = TimeUnit.HOURS.toMillis(1);
     // 缓存终端数量上限，超出后淘汰最久未使用的终端
     private volatile int maxPreAlarmTerms = 10000;
-    //key用于在全局区分nodeCalculate
-    private String key;
-    private JudgeRule judgeRule;
-    private OutPutInterface outputInterface;
+    private volatile JudgeRule judgeRule;
+    private volatile OutPutInterface outputInterface;
     //结束节点是否回退复用（首尾相连）
-    private boolean linkedEndNode = true;
+    private volatile boolean linkedEndNode = true;
 
     {
         for (int i = 0; i < TERM_LOCK_STRIPES; i++) {
@@ -57,7 +84,7 @@ public class NodeCalculate {
     }
 
     public NodeCalculate(String key) {
-        this.key = key;
+        this.key = Objects.requireNonNull(key, "key");
         CalculateMap.putNodeCalculate(key, this);
     }
 
@@ -66,34 +93,44 @@ public class NodeCalculate {
     }
 
     public NodeCalculate(String key, JudgeRule judgeRule, OutPutInterface outputInterface, boolean linkedEndNode) {
-        this.key = key;
-        this.judgeRule = judgeRule;
-        this.outputInterface = outputInterface;
+        this.key = Objects.requireNonNull(key, "key");
+        this.judgeRule = Objects.requireNonNull(judgeRule, "judgeRule");
+        this.outputInterface = Objects.requireNonNull(outputInterface, "outputInterface");
         this.linkedEndNode = linkedEndNode;
         CalculateMap.putNodeCalculate(key, this);
     }
 
+    /**
+     * 同步计算并回调输出。
+     *
+     * @return 回调返回的报警列表；输入非法、回调返回 null 或计算/回调异常时返回空列表（不会返回 null）
+     */
     public List<TripleAlarm> syncBeginCalculate(List<Node> nodes, String termId) {
         if (nodes == null || nodes.isEmpty() || termId == null || termId.isEmpty()) {
             log.debug("没有数据，不做计算");
-            return null;
+            return Collections.emptyList();
         }
+        ensureConfigured();
         maybeCleanupExpired();
         NodeCalculateThread ncThread = new NodeCalculateThread(judgeRule, outputInterface, nodes, termId);
-        synchronized (getTermLock(termId)) {
-            CalculateResult calculateResult = ncThread.judgeNodes(nodes, termId);
-            return outputInterface.outputAlarms(calculateResult.getTripleAlarms(), judgeRule);
-        }
+        return ncThread.calculate();
     }
 
+    /**
+     * 异步提交计算，计算完成后触发 {@link OutPutInterface} 回调。
+     * 输入非法时不做任何计算；计算及回调异常会被捕获并记录日志，不向调用方抛出。
+     * 队列饱和时会拒绝或由调用线程执行任务作为背压；若当前线程正执行计算/回调（持有终端锁），
+     * 为避免锁嵌套死锁会直接拒绝并记录错误日志。
+     */
     public void asyncBeginCalculate(List<Node> nodes, String termId) {
-        if (nodes != null && !nodes.isEmpty()) {
-            maybeCleanupExpired();
-            NodeCalculateThread ncThread = new NodeCalculateThread(judgeRule, outputInterface, nodes, termId);
-            messageExecutor.execute(ncThread);
-        } else {
+        if (nodes == null || nodes.isEmpty() || termId == null || termId.isEmpty()) {
             log.debug("没有数据，不做计算");
+            return;
         }
+        ensureConfigured();
+        maybeCleanupExpired();
+        NodeCalculateThread ncThread = new NodeCalculateThread(judgeRule, outputInterface, nodes, termId);
+        messageExecutor.execute(ncThread);
     }
 
     /**
@@ -103,12 +140,48 @@ public class NodeCalculate {
         CalculateMap.removeNodeCalculate(key, this);
     }
 
+    public void setJudgeRule(JudgeRule judgeRule) {
+        this.judgeRule = Objects.requireNonNull(judgeRule, "judgeRule");
+    }
+
+    public void setOutputInterface(OutPutInterface outputInterface) {
+        this.outputInterface = Objects.requireNonNull(outputInterface, "outputInterface");
+    }
+
+    public void setLinkedEndNode(boolean linkedEndNode) {
+        this.linkedEndNode = linkedEndNode;
+    }
+
     public void setPreAlarmExpireMillis(long preAlarmExpireMillis) {
         this.preAlarmExpireMillis = Math.max(0L, preAlarmExpireMillis);
     }
 
     public void setMaxPreAlarmTerms(int maxPreAlarmTerms) {
         this.maxPreAlarmTerms = Math.max(1, maxPreAlarmTerms);
+    }
+
+    private void ensureConfigured() {
+        if (judgeRule == null || outputInterface == null) {
+            throw new IllegalStateException("judgeRule 与 outputInterface 必须设置");
+        }
+    }
+
+    private static void enterCalculation() {
+        Integer depth = CALCULATION_DEPTH.get();
+        CALCULATION_DEPTH.set(depth == null ? 1 : depth + 1);
+    }
+
+    private static void exitCalculation() {
+        Integer depth = CALCULATION_DEPTH.get();
+        if (depth == null || depth <= 1) {
+            CALCULATION_DEPTH.remove();
+        } else {
+            CALCULATION_DEPTH.set(depth - 1);
+        }
+    }
+
+    private static boolean isInsideCalculation() {
+        return CALCULATION_DEPTH.get() != null;
     }
 
     private Object getTermLock(String termId) {
@@ -246,12 +319,13 @@ public class NodeCalculate {
         private final OutPutInterface subOutputInterface;
         private final List<AlarmLevel> alarmLevels;
         private final boolean reuseEndNode;
+        private boolean judgeTimeNullWarned;
 
         public NodeCalculateThread(JudgeRule subJudgeRule, OutPutInterface outputInterface, List<Node> nodes, String termId) {
             this.subJudgeRule = subJudgeRule;
             List<AlarmLevel> levels = subJudgeRule.getAlarmLevels();
             this.alarmLevels = levels == null ? new ArrayList<>() : new ArrayList<>(levels);
-            this.alarmLevels.sort(Comparator.comparing(AlarmLevel::getPriority));
+            this.alarmLevels.sort(Comparator.comparingInt(AlarmLevel::getPriority));
             this.subOutputInterface = outputInterface;
             this.nodes = nodes;
             this.termId = termId;
@@ -259,145 +333,165 @@ public class NodeCalculate {
         }
 
         public void run() {
-            log.debug("{}startCalculate!", nodes.size());
-            if (!check(nodes, termId)) return;
-            maybeCleanupExpired();
+            log.debug("startCalculate, termId={}, nodeCount={}", termId, nodes.size());
+            calculate();
+        }
+
+        /**
+         * 在终端号对应的锁内完成判定与回调。
+         * 计算或回调异常统一捕获并记录日志，返回空列表，保证 sync/async 两条路径行为一致。
+         */
+        List<TripleAlarm> calculate() {
             synchronized (getTermLock(termId)) {
+                enterCalculation();
                 try {
-                    List<TripleAlarm> tripleAlarms = judgeNodes(nodes, termId).getTripleAlarms();
-                    if (tripleAlarms == null) return;
-                    this.subOutputInterface.outputAlarms(tripleAlarms, this.subJudgeRule);
+                    CalculateResult calculateResult = judgeNodes(nodes, termId);
+                    List<TripleAlarm> tripleAlarms = calculateResult.getTripleAlarms();
+                    if (tripleAlarms == null) {
+                        tripleAlarms = Collections.emptyList();
+                    }
+                    List<TripleAlarm> output = subOutputInterface.outputAlarms(tripleAlarms, subJudgeRule);
+                    return output == null ? Collections.emptyList() : output;
                 } catch (Exception e) {
-                    log.error("calculate error, termId=" + termId, e);
+                    log.error("calculate error, termId={}", termId, e);
+                    return Collections.emptyList();
+                } finally {
+                    exitCalculation();
                 }
             }
-            //添加报警保存代码
         }
 
-        private boolean check(List<Node> nodes, String termId) {
-            if (termId == null || termId.isEmpty()) return false;
-            if (nodes == null || nodes.isEmpty()) return false;
-            return true;
-        }
-
+        /**
+         * 对单个终端的数据执行判定：每个报警等级独立维护状态机（0 未开始 / 1 已开始 / 2 进行中），
+         * 结束后经过最短持续时间校验再输出，未结束的报警缓存到 PREALARM_MAP。
+         */
         public CalculateResult judgeNodes(List<Node> nodes, String termId) {
             PreAlarmEntry preEntry = PREALARM_MAP.get(termId);
-            List<TripleAlarm> pTripleAlarms = preEntry == null ? null : preEntry.alarms;
-            //留存报警状态map
-            //0默认值,1已存在start,2已存在mid,3end
-            //key alarmLevelId val state
-            Map<Integer, Integer> stateMap = new HashMap<>();
-            Map<Integer, TripleAlarm> preAlarmMap = new HashMap<>();
-            if (pTripleAlarms != null && !pTripleAlarms.isEmpty()) {
-                for (TripleAlarm pTripleAlarm : pTripleAlarms) {
-                    preAlarmMap.put(pTripleAlarm.getAlarmLevel().getId(), pTripleAlarm);
-                    if (pTripleAlarm.getMid() != null) {                                        //存在mid点
-                        stateMap.put(pTripleAlarm.getAlarmLevel().getId(), 2);
-                    } else {
-                        if (pTripleAlarm.getStart() != null) {                                //不存在mid点,存在start点
-                            stateMap.put(pTripleAlarm.getAlarmLevel().getId(), 1);
-                        }
-                    }
+            List<TripleAlarm> cachedAlarms = preEntry == null ? Collections.emptyList() : preEntry.alarms;
+            Map<Integer, TripleAlarm> cachedByLevel = new HashMap<>();
+            for (TripleAlarm cached : cachedAlarms) {
+                if (cached.getAlarmLevel() != null) {
+                    cachedByLevel.put(cached.getAlarmLevel().getId(), cached);
                 }
             }
-            //初始化结果数据
-            Map<Integer, List<TripleAlarm>> integerListMap = new HashMap<>();
-            for (AlarmLevel alarmLevel : alarmLevels) {
-                Integer alarmLevelId = alarmLevel.getId();
-                List<TripleAlarm> calcList = new ArrayList<>();
-                if (preAlarmMap.containsKey(alarmLevelId)) {
-                    calcList.add(preAlarmMap.get(alarmLevelId));
-                }
-                integerListMap.put(alarmLevel.getId(), calcList);
-            }
-            log.debug(termId + " prevAlarmMap contains:" + integerListMap);
-            //减i
-            Map<Integer, Integer> tempIMap = new HashMap<>();
-            for (AlarmLevel alarmLevel : alarmLevels) {
-                tempIMap.put(alarmLevel.getId(), 0);
-            }
-            int maxTempI = 0;
-            for (int i = 0; i < nodes.size() + maxTempI; i++) {
-                for (AlarmLevel alarmLevel : alarmLevels) {
-                    Integer alarmLevelId = alarmLevel.getId();
-                    int tempI = reuseEndNode ? tempIMap.get(alarmLevelId) : 0;
-                    int offsetI = i - tempI;
-                    if (offsetI < 0 || offsetI > nodes.size() - 1) continue;
-                    Node temp = nodes.get(offsetI);
-                    if (!termId.equals(temp.getTermId())) continue;
-                    TripleAlarm lastTripleAlarm = new TripleAlarm();
-                    lastTripleAlarm.setAlarmLevel(alarmLevel);
 
-                    if (integerListMap.containsKey(alarmLevelId)) {
-                        List<TripleAlarm> tripleAlarms = integerListMap.get(alarmLevelId);
-                        if (!tripleAlarms.isEmpty()) {
-                            lastTripleAlarm = tripleAlarms.get(tripleAlarms.size() - 1);
-                        }
-                    }
-
-                    int status = 0;
-                    if (stateMap.containsKey(alarmLevelId)) {
-                        status = stateMap.get(alarmLevelId);
-                    }
-                    switch (status) {
-                        case 0:
-                            TripleAlarm newTripleAlarm = new TripleAlarm();
-                            newTripleAlarm.setAlarmLevel(alarmLevel);
-                            ResultNode resultNode0 = subJudgeRule.judgeStart(newTripleAlarm, alarmLevel, temp);
-                            if (resultNode0.isNode()) {
-                                newTripleAlarm.setTermId(temp.getTermId());
-                                newTripleAlarm.setStart(temp);
-                                integerListMap.get(alarmLevelId).add(newTripleAlarm);
-                            }
-                            log.debug(resultNode0.getMessage());
-                            status = resultNode0.getStatus();
-                            break;
-                        case 1:
-                        case 2:
-                            ResultNode resultNode1 = subJudgeRule.judgeMid(lastTripleAlarm, alarmLevel, temp, offsetI == nodes.size() - 1);
-                            if (resultNode1.isNode()) {
-                                lastTripleAlarm.setMid(temp);
-                            } else {
-                                lastTripleAlarm.setEnd(temp);
-                                if (reuseEndNode) {
-                                    tempI++;
-                                    maxTempI = Math.max(tempI, maxTempI);
-                                    tempIMap.put(alarmLevelId, tempI);
-                                }
-                            }
-                            log.debug(resultNode1.getMessage());
-                            status = resultNode1.getStatus();
-                            break;
-                    }
-                    stateMap.put(alarmLevelId, status);
-                }
-            }
-            List<TripleAlarm> unfinishList = new ArrayList<>();
             List<TripleAlarm> resultList = new ArrayList<>();
-            for (Integer alarmLevelId : integerListMap.keySet()) {
-                List<TripleAlarm> tripleAlarms = integerListMap.get(alarmLevelId);
-                if (tripleAlarms != null && !tripleAlarms.isEmpty()) {
-                    TripleAlarm tripleAlarm = tripleAlarms.get(tripleAlarms.size() - 1);
-                    if (tripleAlarm.getEnd() == null) {
-                        unfinishList.add(tripleAlarm);
+            List<TripleAlarm> unfinishedList = new ArrayList<>();
+            for (AlarmLevel alarmLevel : alarmLevels) {
+                List<TripleAlarm> levelAlarms = new ArrayList<>();
+                TripleAlarm cached = cachedByLevel.get(alarmLevel.getId());
+                if (cached != null) {
+                    levelAlarms.add(cached);
+                }
+                processLevel(alarmLevel, levelAlarms, nodes, termId);
+
+                if (levelAlarms.isEmpty()) continue;
+                for (TripleAlarm alarm : levelAlarms) {
+                    if (qualifiesKeepTime(alarm)) {
+                        resultList.add(alarm);
                     }
-                    resultList.addAll(tripleAlarms);
+                }
+                TripleAlarm last = levelAlarms.get(levelAlarms.size() - 1);
+                if (last.getEnd() == null) {
+                    unfinishedList.add(last);
                 }
             }
-            if (!resultList.isEmpty()) {
-                if (unfinishList.isEmpty()) {
-                    // 报警已全部结束，不再保留该终端的状态，避免缓存长期占用内存
-                    PREALARM_MAP.remove(termId);
-                } else {
-                    PREALARM_MAP.put(termId, new PreAlarmEntry(unfinishList, currentTimeMillis()));
-                    log.debug(termId + " prevAlarmMap put:" + unfinishList);
-                }
+
+            // 缓存只取决于是否存在未结束的报警，与 keepTime 过滤后的输出结果无关
+            if (unfinishedList.isEmpty()) {
+                PREALARM_MAP.remove(termId);
+            } else {
+                PREALARM_MAP.put(termId, new PreAlarmEntry(unfinishedList, currentTimeMillis()));
+                log.debug("{} prevAlarmMap put:{}", termId, unfinishedList);
             }
 
             CalculateResult calculateResult = new CalculateResult();
             calculateResult.setTripleAlarms(resultList);
             calculateResult.setResult("success");
             return calculateResult;
+        }
+
+        /**
+         * 单个报警等级在节点序列上的状态机。
+         * <p>
+         * 与旧实现中的统一循环不同，这里每个等级独立按节点顺序推进：状态为 0 时调用 judgeStart，
+         * 状态为 1/2 时调用 judgeMid；首尾相连模式下报警结束时会回退到当前结束节点，
+         * 以状态 0 再判定一次是否可作为新报警的起点。
+         */
+        private void processLevel(AlarmLevel alarmLevel, List<TripleAlarm> levelAlarms, List<Node> nodes, String termId) {
+            int status = initialStatus(levelAlarms);
+            int index = 0;
+            boolean endNodeReused = false;
+            while (index < nodes.size()) {
+                Node node = nodes.get(index);
+                if (!termId.equals(node.getTermId())) {
+                    index++;
+                    endNodeReused = false;
+                    continue;
+                }
+                boolean isLastNode = index == nodes.size() - 1;
+                boolean endedHere = false;
+                if (status == 0 || levelAlarms.isEmpty()) {
+                    // levelAlarms 为空但状态非 0 属于非契约 JudgeRule 的返回值，按状态 0 重新判定起点，避免越界
+                    status = 0;
+                    TripleAlarm newAlarm = new TripleAlarm();
+                    newAlarm.setAlarmLevel(alarmLevel);
+                    ResultNode resultNode = subJudgeRule.judgeStart(newAlarm, alarmLevel, node);
+                    if (resultNode.isNode()) {
+                        newAlarm.setTermId(node.getTermId());
+                        newAlarm.setStart(node);
+                        levelAlarms.add(newAlarm);
+                    }
+                    log.debug(resultNode.getMessage());
+                    status = resultNode.getStatus();
+                } else {
+                    TripleAlarm current = levelAlarms.get(levelAlarms.size() - 1);
+                    ResultNode resultNode = subJudgeRule.judgeMid(current, alarmLevel, node, isLastNode);
+                    if (resultNode.isNode()) {
+                        current.setMid(node);
+                    } else {
+                        current.setEnd(node);
+                        endedHere = true;
+                    }
+                    log.debug(resultNode.getMessage());
+                    status = resultNode.getStatus();
+                }
+                if (endedHere && reuseEndNode && status == 0 && !endNodeReused) {
+                    // 首尾相连：结束节点回退复用，下一轮以状态 0 重新作为起点候选判定
+                    endNodeReused = true;
+                    continue;
+                }
+                endNodeReused = false;
+                index++;
+            }
+        }
+
+        /**
+         * 由已有的最后一条报警恢复状态：存在 mid 为进行中(2)，仅有 start 为已开始(1)，否则未开始(0)
+         */
+        private int initialStatus(List<TripleAlarm> levelAlarms) {
+            if (levelAlarms.isEmpty()) return 0;
+            TripleAlarm last = levelAlarms.get(levelAlarms.size() - 1);
+            if (last.getMid() != null) return 2;
+            if (last.getStart() != null) return 1;
+            return 0;
+        }
+
+        /**
+         * 校验报警是否达到最短持续时间（AlarmLevel#getKeepTime，单位秒）；
+         * judgeTime 返回 null 时按未达标处理，并在每次计算中仅告警一次避免刷屏
+         */
+        private boolean qualifiesKeepTime(TripleAlarm alarm) {
+            ResultNode resultNode = subJudgeRule.judgeTime(Collections.singletonList(alarm));
+            if (resultNode == null) {
+                if (!judgeTimeNullWarned) {
+                    judgeTimeNullWarned = true;
+                    log.warn("judgeTime returned null, alarm treated as not qualified. termId={}, rule={}",
+                            termId, subJudgeRule.getClass().getName());
+                }
+                return false;
+            }
+            return resultNode.isNode();
         }
     }
 }

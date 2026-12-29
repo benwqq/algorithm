@@ -64,17 +64,17 @@ public class GpsData implements BaseData {
     }
 
     public static Date toDate(String date, String reg) {
+        if (date == null || reg == null) return null;
         try {
             return new SimpleDateFormat(reg).parse(date);
         } catch (ParseException e) {
-            e.printStackTrace();
+            return null;
         }
-        return null;
     }
 
     @Override
     public LocalDateTime getTimeBase() {
-        if (realSystemTime == null) return null;
+        if (readlocateTime == null) return null;
         ZoneId zoneId = ZoneId.systemDefault();
         return LocalDateTime.ofInstant(readlocateTime.toInstant(), zoneId);
     }
